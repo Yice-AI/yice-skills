@@ -1,0 +1,366 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+STATE_DB="$CODEX_HOME/state_5.sqlite"
+DAYS=7
+TOP=10
+SHOW_PROJECT=0
+LARGE_EVENTS=0
+SESSION_ID=""
+
+usage() {
+  cat <<'EOF'
+Usage: codex-token-report [options]
+
+Options:
+  -d, --days N       Days to inspect. Default: 7.
+  -t, --top N        Number of high-token threads. Default: 10.
+  -p, --project      Include current working directory totals.
+      --large-events Scan recent Codex JSONL logs for large images/events.
+      --session ID   Safely audit one Codex session/thread without raw JSONL output.
+  -h, --help         Show help.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d|--days) DAYS="${2:-}"; shift 2 ;;
+    -t|--top) TOP="${2:-}"; shift 2 ;;
+    -p|--project) SHOW_PROJECT=1; shift ;;
+    --large-events) LARGE_EVENTS=1; shift ;;
+    --session) SESSION_ID="${2:-}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if ! [[ "$DAYS" =~ '^[0-9]+$' ]] || [[ "$DAYS" -lt 1 ]]; then
+  echo "--days must be a positive integer" >&2
+  exit 2
+fi
+
+if ! [[ "$TOP" =~ '^[0-9]+$' ]] || [[ "$TOP" -lt 1 ]]; then
+  echo "--top must be a positive integer" >&2
+  exit 2
+fi
+
+fmt_num() {
+  awk -v n="${1:-0}" 'BEGIN {
+    s = sprintf("%.0f", n)
+    out = ""
+    while (length(s) > 3) {
+      out = "," substr(s, length(s)-2, 3) out
+      s = substr(s, 1, length(s)-3)
+    }
+    print s out
+  }'
+}
+
+print_kv() {
+  printf "  %-24s %s\n" "$1" "$2"
+}
+
+sqlite_scalar() {
+  sqlite3 "$STATE_DB" "$1"
+}
+
+audit_session() {
+  local session_id="$1"
+  local session_file=""
+
+  if [[ -z "$session_id" ]]; then
+    echo "--session requires a thread id" >&2
+    exit 2
+  fi
+
+  session_file="$(
+    find "$CODEX_HOME/sessions" "$CODEX_HOME/archived_sessions" -name "*${session_id}*.jsonl" -print -quit 2>/dev/null || true
+  )"
+
+  if [[ -z "$session_file" ]]; then
+    echo "Session JSONL not found for: $session_id" >&2
+    exit 1
+  fi
+
+  ruby - "$session_file" "$session_id" <<'RUBY'
+require "json"
+
+path, requested_id = ARGV
+stats = Hash.new(0)
+last_total = {}
+first_ts = nil
+last_ts = nil
+risky = []
+largest_outputs = []
+largest_lines = []
+
+safe_snippet = lambda do |text, max = 140|
+  text.to_s.gsub(/\s+/, " ").slice(0, max)
+end
+
+File.foreach(path).with_index(1) do |line, lineno|
+  stats[:lines] += 1
+  len = line.bytesize
+  largest_lines << [len, lineno]
+  largest_lines = largest_lines.sort_by { |x| -x[0] }.first(5)
+  stats[:base64_image_lines] += 1 if line.include?("data:image/") && line.include?(";base64")
+  stats[:base64_image_bytes] += len if line.include?("data:image/") && line.include?(";base64")
+
+  obj = JSON.parse(line) rescue nil
+  next unless obj
+
+  first_ts ||= obj["timestamp"]
+  last_ts = obj["timestamp"] || last_ts
+  payload = obj["payload"] || {}
+
+  case obj["type"]
+  when "response_item"
+    case payload["type"]
+    when "function_call"
+      stats[:function_calls] += 1
+      name = payload["name"].to_s
+      args_raw = payload["arguments"].to_s
+      args = JSON.parse(args_raw) rescue {}
+      cmd = args.fetch("cmd", args_raw).to_s
+      stats[:rtk_calls] += 1 if cmd.match?(%r{(^|[ /])rtk\s|/rtk\s})
+      stats[:codex_token_report_calls] += 1 if cmd.include?("codex-token-report")
+      direct_session_read =
+        cmd.match?(/\b(cat|sed|head|tail|grep|rg|awk)\b/) &&
+        cmd.match?(/(\.jsonl|rollout-|\/sessions\/|\/archived_sessions\/|shell_snapshots)/) &&
+        !cmd.include?("codex-token-report")
+      if direct_session_read
+        stats[:direct_session_reads] += 1
+        risky << [lineno, name, safe_snippet.call(cmd)]
+        risky = risky.first(12)
+      end
+    when "function_call_output"
+      stats[:function_outputs] += 1
+      output = payload["output"].to_s
+      largest_outputs << [output.bytesize, payload["call_id"].to_s]
+      largest_outputs = largest_outputs.sort_by { |x| -x[0] }.first(8)
+    when "message"
+      role = payload["role"].to_s
+      stats[:"messages_#{role}"] += 1
+    when "reasoning"
+      stats[:reasoning_items] += 1
+      stats[:encrypted_reasoning_items] += 1 if payload["encrypted_content"]
+    end
+  when "event_msg"
+    if payload["type"] == "token_count"
+      stats[:token_samples] += 1
+      usage = payload.dig("info", "total_token_usage") || {}
+      last_total = usage
+    end
+  end
+end
+
+fmt = lambda { |n| n.to_i.to_s.reverse.gsub(/(\d{3})(?=\d)/, '\\1,').reverse }
+
+puts "Codex Session Token Audit"
+puts "Thread: #{requested_id}"
+puts "File: #{path}"
+puts "Time: #{first_ts} -> #{last_ts}"
+puts
+puts "Token Counters"
+%w[input_tokens cached_input_tokens output_tokens reasoning_output_tokens total_tokens].each do |key|
+  puts "  %-26s %s" % [key.tr("_", " "), fmt.call(last_total[key] || 0)]
+end
+puts
+puts "Event Summary"
+[
+  [:jsonl_lines, stats[:lines]],
+  [:function_calls, stats[:function_calls]],
+  [:function_outputs, stats[:function_outputs]],
+  [:rtk_calls, stats[:rtk_calls]],
+  [:codex_token_report_calls, stats[:codex_token_report_calls]],
+  [:direct_session_reads, stats[:direct_session_reads]],
+  [:token_samples, stats[:token_samples]],
+  [:encrypted_reasoning_items, stats[:encrypted_reasoning_items]],
+  [:base64_image_lines, stats[:base64_image_lines]],
+  [:base64_image_bytes, stats[:base64_image_bytes]]
+].each { |key, value| puts "  %-26s %s" % [key.to_s.tr("_", " "), fmt.call(value)] }
+
+puts
+puts "Largest JSONL Lines"
+largest_lines.each do |bytes, lineno|
+  puts "  line %-8s %12s bytes" % [lineno, fmt.call(bytes)]
+end
+
+puts
+puts "Largest Tool Outputs"
+largest_outputs.each do |bytes, call_id|
+  puts "  %-32s %12s bytes" % [call_id.empty? ? "(unknown)" : call_id, fmt.call(bytes)]
+end
+
+puts
+puts "Risky Direct Session Reads"
+if risky.empty?
+  puts "  none detected"
+else
+  risky.each do |lineno, name, cmd|
+    puts "  line #{lineno}: #{name} -> #{cmd}"
+  end
+end
+
+puts
+puts "Guidance"
+if stats[:direct_session_reads] > 0
+  puts "  Replace raw JSONL reads with: codex-token-report --session #{requested_id}"
+  puts "  If old context is needed, write a short handoff summary instead of dumping the rollout."
+else
+  puts "  No raw session-log dump pattern detected."
+end
+RUBY
+}
+
+if [[ -n "$SESSION_ID" ]]; then
+  audit_session "$SESSION_ID"
+  exit 0
+fi
+
+echo "Codex Token Report"
+echo "Generated: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo "Directory: $(pwd)"
+echo
+
+echo "Tools"
+if command -v rtk >/dev/null 2>&1; then
+  print_kv "RTK" "$(rtk --version 2>/dev/null || echo detected)"
+else
+  print_kv "RTK" "not found"
+fi
+
+if command -v serena >/dev/null 2>&1; then
+  print_kv "Serena" "$(serena --version 2>/dev/null || echo detected)"
+else
+  print_kv "Serena" "not found"
+fi
+
+if [[ -f "$CODEX_HOME/config.toml" ]] && grep -q 'mcp_servers.serena' "$CODEX_HOME/config.toml"; then
+  print_kv "Serena MCP" "configured"
+else
+  print_kv "Serena MCP" "not configured"
+fi
+echo
+
+echo "RTK Measured Savings"
+if command -v rtk >/dev/null 2>&1; then
+  if command -v jq >/dev/null 2>&1; then
+    rtk_json="$(rtk gain --format json 2>/dev/null || true)"
+    if [[ -n "$rtk_json" ]]; then
+      print_kv "Commands" "$(fmt_num "$(printf '%s' "$rtk_json" | jq -r '.summary.total_commands // 0')")"
+      print_kv "Input tokens" "$(fmt_num "$(printf '%s' "$rtk_json" | jq -r '.summary.total_input // 0')")"
+      print_kv "Output tokens" "$(fmt_num "$(printf '%s' "$rtk_json" | jq -r '.summary.total_output // 0')")"
+      print_kv "Saved tokens" "$(fmt_num "$(printf '%s' "$rtk_json" | jq -r '.summary.total_saved // 0')")"
+      print_kv "Average savings" "$(printf '%s' "$rtk_json" | jq -r '(.summary.avg_savings_pct // 0 | tostring)' | awk '{printf "%.1f%%", $1}')"
+    else
+      rtk gain | sed 's/^/  /'
+    fi
+  else
+    rtk gain | sed 's/^/  /'
+  fi
+else
+  echo "  RTK unavailable"
+fi
+echo
+
+echo "Codex Thread Usage"
+if [[ ! -f "$STATE_DB" ]]; then
+  echo "  State DB not found: $STATE_DB"
+  exit 0
+fi
+
+all_stats="$(sqlite_scalar "select count(*) || char(9) || coalesce(sum(tokens_used),0) from threads;")"
+recent_stats="$(sqlite_scalar "select count(*) || char(9) || coalesce(sum(tokens_used),0) from threads where updated_at >= strftime('%s','now','-${DAYS} days');")"
+all_count="${all_stats%%$'\t'*}"
+all_tokens="${all_stats#*$'\t'}"
+recent_count="${recent_stats%%$'\t'*}"
+recent_tokens="${recent_stats#*$'\t'}"
+print_kv "All threads" "$(fmt_num "$all_count") threads, $(fmt_num "$all_tokens") tokens"
+print_kv "Recent ${DAYS} days" "$(fmt_num "$recent_count") threads, $(fmt_num "$recent_tokens") tokens"
+
+if [[ "$SHOW_PROJECT" -eq 1 ]]; then
+  cwd_escaped="$(pwd | sed "s/'/''/g")"
+  project_stats="$(sqlite_scalar "select count(*) || char(9) || coalesce(sum(tokens_used),0) from threads where cwd = '$cwd_escaped';")"
+  project_count="${project_stats%%$'\t'*}"
+  project_tokens="${project_stats#*$'\t'}"
+  print_kv "Current project" "$(fmt_num "$project_count") threads, $(fmt_num "$project_tokens") tokens"
+fi
+echo
+
+echo "Daily Trend"
+sqlite3 -separator $'\t' "$STATE_DB" "
+with recursive dates(d) as (
+  select date('now','localtime','-${DAYS} days')
+  union all
+  select date(d, '+1 day') from dates where d < date('now','localtime')
+),
+usage as (
+  select
+    date(updated_at,'unixepoch','localtime') as d,
+    count(*) as threads,
+    coalesce(sum(tokens_used),0) as tokens,
+    coalesce(cast(avg(tokens_used) as integer),0) as avg_tokens,
+    sum(case when tokens_used >= 10000000 then 1 else 0 end) as high_threads
+  from threads
+  where updated_at >= strftime('%s','now','-${DAYS} days')
+  group by d
+)
+select dates.d, coalesce(threads,0), coalesce(tokens,0), coalesce(avg_tokens,0), coalesce(high_threads,0)
+from dates left join usage on usage.d = dates.d
+order by dates.d;
+" | awk -F '\t' '
+  BEGIN { printf "  %-10s %8s %15s %15s %8s\n", "Date", "Threads", "Tokens", "Avg/thread", "High" }
+  { printf "  %-10s %8s %15s %15s %8s\n", $1, $2, fmt($3), fmt($4), $5 }
+  function fmt(n, s, out) {
+    s = sprintf("%.0f", n); out = ""
+    while (length(s) > 3) { out = "," substr(s, length(s)-2, 3) out; s = substr(s, 1, length(s)-3) }
+    return s out
+  }
+'
+echo
+
+echo "High-token Threads"
+sqlite3 -separator $'\t' "$STATE_DB" "
+select
+  tokens_used,
+  datetime(updated_at,'unixepoch','localtime'),
+  coalesce(nullif(model,''),'unknown'),
+  coalesce(nullif(reasoning_effort,''),'unknown'),
+  id,
+  substr(replace(coalesce(title,''), char(10), ' '), 1, 100)
+from threads
+where updated_at >= strftime('%s','now','-${DAYS} days')
+order by tokens_used desc
+limit $TOP;
+" | awk -F '\t' '
+  BEGIN { printf "  %-14s %-19s %-12s %-8s %-36s %s\n", "Tokens", "Updated", "Model", "Effort", "Thread", "Title" }
+  { printf "  %-14s %-19s %-12s %-8s %-36s %s\n", fmt($1), $2, $3, $4, $5, $6 }
+  function fmt(n, s, out) {
+    s = sprintf("%.0f", n); out = ""
+    while (length(s) > 3) { out = "," substr(s, length(s)-2, 3) out; s = substr(s, 1, length(s)-3) }
+    return s out
+  }
+'
+
+if [[ "$LARGE_EVENTS" -eq 1 ]]; then
+  echo
+  echo "Large JSONL Events"
+  find "$CODEX_HOME/sessions" "$CODEX_HOME/archived_sessions" -name '*.jsonl' -mtime "-${DAYS}" 2>/dev/null \
+    | while read -r f; do
+        image_lines="$(grep -c 'data:image/[^;]*;base64' "$f" 2>/dev/null || true)"
+        image_bytes="$(awk '/data:image\/[^;]*;base64/ {sum += length($0)} END {print sum + 0}' "$f" 2>/dev/null || echo 0)"
+        max_line="$(awk '{if (length($0) > max) max = length($0)} END {print max + 0}' "$f" 2>/dev/null || echo 0)"
+        if [[ "$image_lines" -gt 0 || "$max_line" -gt 250000 ]]; then
+          printf "  %-8s image lines, %-12s image bytes, max line %-10s %s\n" \
+            "$image_lines" "$(fmt_num "$image_bytes")" "$(fmt_num "$max_line")" "$(basename "$f")"
+        fi
+      done | sort -k5,5nr | head -n "$TOP"
+fi
+
+echo
+echo "Notes"
+echo "  - RTK token savings are estimates for wrapped command output, not exact model-token counts or billing savings."
+echo "  - Semantic tools reduce broad reads but usually do not expose exact saved-token counters."
+echo "  - Large screenshots, base64 images, old chat logs, and generated files often dominate token use."

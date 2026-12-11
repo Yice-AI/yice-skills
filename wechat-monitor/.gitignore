@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 环境变量和密钥
+.env
+.env.local
+*.local
+
+# 报告和日志
+reports/
+*.log
+
+# 产品配置（包含真实fakeid）
+*/
+!sample-accounts.json
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
